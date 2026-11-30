@@ -1,968 +1,438 @@
-// V6 fixed-speed integration. Verify with motor power disconnected first.
-// Compatible with the existing Glove_Transmitter V2 sketch (GLV2).
+// Forklift_Final.ino  -  FORKLIFT ESP32 (runs from the forklift battery)
+// Obeys commands from Glove_Final.ino over ESP-NOW.
+// Limit switches: upper on GPIO34, lower on GPIO35 (NC switch, COM to GND, pull-up to 3.3 V).
+// LED on GPIO13 (through a 220 ohm resistor to GND) lights while a limit switch is pressed.
+// Buzzer on GPIO23 through an NPN transistor (active 5 V buzzer).
+// Board: ESP32 Dev Module. Upload with the battery OFF and VIN disconnected,
+// then unplug USB before powering from the battery.
+//
+// Safety built in:
+//   - All motor pins start LOW before the radio starts.
+//   - No valid glove packet for 250 ms -> everything stops.
+//   - After a lost link or a restart, the forklift waits until the glove has
+//     been switched OFF and ON again (the glove does the OFF for you).
+//   - 100 ms pause with all outputs off between any two different moves.
+//   - Wheels and lift never run together.
+//   - Upper switch pressed -> LIFT UP blocked (LIFT DOWN still allowed), and the reverse.
+//   - A broken or unplugged switch wire reads as pressed, so it blocks that direction.
+//   - LED is on while either switch is pressed.
+//   - Buzzer: one 0.5 s beep when a switch is first pressed, then beep-beep
+//     for as long as you keep asking the lift to go past that switch.
+//   - Lift runs at LIFT_SPEED_PERCENT (60 %) using PWM; wheels stay full speed.
+
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <esp_idf_version.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
 #include <math.h>
-#include <string.h>
-
-// ToF previously failed initialization. Enable ONLY after mounting/calibrating it.
-// Both NC mechanical limit switches are required in either configuration.
-#define USE_TOF 0
-// Change to 1 ONLY after both NC switches and external pull-ups are verified.
-#define LIFT_ENABLED 0
-#if USE_TOF
-#include <Wire.h>
-#include <Adafruit_VL53L0X.h>
-#endif
 
 const uint8_t GLOVE_MAC[6] = {0xC8, 0x85, 0x41, 0xE2, 0xD9, 0xE4};
-const uint8_t FORKLIFT_MAC[6] = {0x24, 0x62, 0xAB, 0xF0, 0x70, 0x90};
+const uint8_t FORKLIFT_MAC[6] = {0x24, 0x62, 0xAB, 0xEF, 0xDF, 0xC8};
 const uint8_t CHANNEL = 1;
-const uint32_t MAGIC = 0x474C5632; // Matching protocol marker: GLV2
 
-struct GloveData
+// L298N (wheels) and BTS7960 (lift) pins, unchanged from the bench sketch
+const int ENA = 32, IN1 = 21, IN2 = 22, ENB = 33, IN3 = 18, IN4 = 19;
+const int RPWM = 25, LPWM = 26, REN = 27, LEN = 14;
+
+// Limit switches (input-only pins, external pull-ups) and LED
+const int UPPER_LIMIT = 34, LOWER_LIMIT = 35;
+const int STATUS_LED = 13;
+const int BUZZER = 23;
+const bool BUZZER_ACTIVE_HIGH = true; // true for the NPN transistor circuit; false only for a low-trigger module
+
+// Lift speed: 0-100 %. 100 = full speed (the old behaviour). Lower = slower.
+// If the lift hums but does not move, the value is too low for the load: raise it.
+const int LIFT_SPEED_PERCENT = 60;
+const int LIFT_PWM_FREQ = 5000, LIFT_PWM_BITS = 8; // 8 bits = duty 0..255
+
+const uint32_t WATCHDOG_MS = 250, PAUSE_MS = 100, FEEDBACK_MS = 200;
+
+// ---------- Types (must stay above every function for the Arduino IDE) ----------
+enum Cmd : uint8_t
+{
+  STOP = 0,
+  FORWARD,
+  BACKWARD,
+  ROTATE_LEFT,
+  ROTATE_RIGHT,
+  FORWARD_LEFT,
+  FORWARD_RIGHT,
+  BACKWARD_LEFT,
+  BACKWARD_RIGHT,
+  LIFT_UP,
+  LIFT_DOWN,
+  CMD_COUNT
+};
+enum FkState : uint8_t
+{
+  FK_OBEYING = 0,
+  FK_OFF,
+  FK_NEEDS_RESTART,
+  FK_PAUSE
+};
+
+const uint32_t MAGIC_CMD = 0x47465733;
+const uint32_t MAGIC_FB = 0x46465733;
+const uint8_t VERSION = 4;
+
+struct __attribute__((packed)) CommandPacket
 {
   uint32_t magic;
-  uint32_t sequence;
+  uint8_t version;
+  uint32_t bootId;
+  uint32_t seq;
+  uint8_t enabled;
+  uint8_t cmd;
   float pitch;
   float roll;
   uint16_t fsr1;
   uint16_t fsr2;
-  uint32_t status;
 };
-static_assert(sizeof(GloveData) == 24, "Packet layout mismatch");
-
-// Sensor status: 1 = OK; other values mean do not use angles.
-const char *sensorStatus(uint32_t status)
+struct __attribute__((packed)) FeedbackPacket
 {
-  switch (status)
+  uint32_t magic;
+  uint8_t version;
+  uint32_t seq;
+  uint32_t gloveSeq;
+  uint8_t applied;
+  uint8_t state;
+  int16_t left;
+  int16_t right;
+  int8_t lift;
+  uint8_t limits; // bit0 upper pressed, bit1 lower pressed, bit2 lift blocked
+};
+static_assert(sizeof(CommandPacket) == 27, "CommandPacket size");
+static_assert(sizeof(FeedbackPacket) == 21, "FeedbackPacket size");
+
+struct Motion
+{
+  int8_t left, right, lift;
+}; // +1 forward/up, -1 reverse/down, 0 off
+
+// Left group, right group, lift for each command
+const Motion MOTION[CMD_COUNT] = {
+    {0, 0, 0},   // STOP
+    {1, 1, 0},   // FORWARD
+    {-1, -1, 0}, // BACKWARD
+    {-1, 1, 0},  // ROTATE LEFT
+    {1, -1, 0},  // ROTATE RIGHT
+    {0, 1, 0},   // FORWARD LEFT
+    {1, 0, 0},   // FORWARD RIGHT
+    {0, -1, 0},  // BACKWARD LEFT
+    {-1, 0, 0},  // BACKWARD RIGHT
+    {0, 0, 1},   // LIFT UP
+    {0, 0, -1},  // LIFT DOWN
+};
+
+const char *cmdName(uint8_t c)
+{
+  static const char *n[] = {"STOP", "FORWARD", "BACKWARD", "ROTATE LEFT", "ROTATE RIGHT",
+                            "FORWARD LEFT", "FORWARD RIGHT", "BACKWARD LEFT", "BACKWARD RIGHT",
+                            "LIFT UP", "LIFT DOWN"};
+  return c < CMD_COUNT ? n[c] : "?";
+}
+
+// ---------- Motor outputs ----------
+void setWheel(int en, int a, int b, int dir)
+{
+  if (dir > 0)
   {
-  case 1:
-    return "OK";
-  case 2:
-    return "MPU NOT FOUND";
-  case 3:
-    return "MPU CONFIG FAILED";
-  case 4:
-    return "CALIBRATION FAILED";
-  case 5:
-    return "MPU READ ERROR";
-  default:
-    return "INVALID/UNKNOWN";
+    digitalWrite(a, HIGH);
+    digitalWrite(b, LOW);
+    digitalWrite(en, HIGH);
+  }
+  else if (dir < 0)
+  {
+    digitalWrite(a, LOW);
+    digitalWrite(b, HIGH);
+    digitalWrite(en, HIGH);
+  }
+  else
+  {
+    digitalWrite(en, LOW);
+    digitalWrite(a, LOW);
+    digitalWrite(b, LOW);
   }
 }
 
-void printMAC(const uint8_t *mac)
+// Lift speed uses PWM on RPWM/LPWM (the wheels stay full on/off).
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+void liftPwmBegin()
 {
-  Serial.printf("%02X:%02X:%02X:%02X:%02X:%02X",
-                (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2],
-                (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5]);
+  ledcAttach(RPWM, LIFT_PWM_FREQ, LIFT_PWM_BITS);
+  ledcAttach(LPWM, LIFT_PWM_FREQ, LIFT_PWM_BITS);
 }
-
-void check(esp_err_t result, const char *operation)
+void liftPwm(int pin, int duty) { ledcWrite(pin, duty); }
+#else
+void liftPwmBegin()
 {
-  if (result == ESP_OK)
+  ledcSetup(0, LIFT_PWM_FREQ, LIFT_PWM_BITS);
+  ledcAttachPin(RPWM, 0);
+  ledcSetup(1, LIFT_PWM_FREQ, LIFT_PWM_BITS);
+  ledcAttachPin(LPWM, 1);
+}
+void liftPwm(int pin, int duty) { ledcWrite(pin == RPWM ? 0 : 1, duty); }
+#endif
+
+void setLift(int dir)
+{
+  digitalWrite(REN, LOW);
+  digitalWrite(LEN, LOW); // disable before changing direction
+  liftPwm(RPWM, 0);
+  liftPwm(LPWM, 0);
+  if (dir == 0)
     return;
-  Serial.printf("ERROR: %s: %s (%d)\n", operation,
-                esp_err_to_name(result), (int)result);
-  while (true)
-    delay(1000);
+  const int duty = constrain(LIFT_SPEED_PERCENT, 0, 100) * 255 / 100;
+  if (dir > 0)
+    liftPwm(LPWM, duty); // UP   (tested polarity: LPWM active)
+  else
+    liftPwm(RPWM, duty); // DOWN (tested polarity: RPWM active)
+  digitalWrite(REN, HIGH);
+  digitalWrite(LEN, HIGH);
 }
 
-void startRadio(const uint8_t *expectedMAC)
+void applyMotion(uint8_t c)
 {
-  if (!WiFi.mode(WIFI_STA))
-  {
-    Serial.println("ERROR: WiFi station mode failed");
-    while (true)
-      delay(1000);
-  }
-  WiFi.setAutoReconnect(false);
-  WiFi.disconnect(false, false); // Leave radio on, disconnect from any router.
-  WiFi.setSleep(false);
-  delay(200);
-  check(esp_wifi_set_channel(CHANNEL, WIFI_SECOND_CHAN_NONE), "Set channel");
-  uint8_t actualMAC[6];
-  check(esp_wifi_get_mac(WIFI_IF_STA, actualMAC), "Read station MAC");
-  Serial.print("Actual station MAC: ");
-  printMAC(actualMAC);
-  Serial.println();
-  if (memcmp(actualMAC, expectedMAC, 6) != 0)
-  {
-    Serial.print("WARNING: Expected MAC ");
-    printMAC(expectedMAC);
-    Serial.println();
-    Serial.println("Check whether the correct board has this sketch.");
-  }
-  uint8_t primary;
-  wifi_second_chan_t secondary;
-  check(esp_wifi_get_channel(&primary, &secondary), "Read channel");
-  Serial.printf("Wi-Fi channel: %u\n", (unsigned)primary);
-  check(esp_now_init(), "ESP-NOW init");
+  const Motion &m = MOTION[c];
+  setWheel(ENA, IN1, IN2, m.left);
+  setWheel(ENB, IN3, IN4, m.right);
+  setLift(m.lift);
 }
 
-const unsigned long TIMEOUT = 250;
+// ---------- Radio ----------
+portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool rxNew = false;
+CommandPacket rxPacket;
 
-struct ReceivedPacket
+bool validPacket(const CommandPacket &p)
 {
-  uint8_t mac[6];
-  int length;
-  unsigned long receivedAt;
-  GloveData data;
-};
-QueueHandle_t packetQueue;
-ReceivedPacket latest = {};
-bool received = false;
-unsigned long lastPrint = 0;
-unsigned long lastRejectPrint = 0;
-uint32_t accepted = 0, rejected = 0;
+  return p.magic == MAGIC_CMD && p.version == VERSION && p.bootId != 0 &&
+         p.enabled <= 1 && p.cmd < CMD_COUNT &&
+         isfinite(p.pitch) && isfinite(p.roll) && fabsf(p.pitch) <= 360 && fabsf(p.roll) <= 360 &&
+         p.fsr1 <= 4095 && p.fsr2 <= 4095;
+}
+
+void handlePacket(const uint8_t *mac, const uint8_t *data, int len)
+{
+  if (len != (int)sizeof(CommandPacket) || memcmp(mac, GLOVE_MAC, 6) != 0)
+    return;
+  CommandPacket p;
+  memcpy(&p, data, sizeof(p));
+  if (!validPacket(p))
+    return;
+  portENTER_CRITICAL(&rxMux);
+  rxPacket = p;
+  rxNew = true;
+  portEXIT_CRITICAL(&rxMux);
+}
 
 #if ESP_IDF_VERSION_MAJOR >= 5
-void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len)
-{
-  const uint8_t *mac = info->src_addr;
+void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) { handlePacket(info->src_addr, data, len); }
 #else
-void onReceive(const uint8_t *mac, const uint8_t *data, int len)
-{
+void onRecv(const uint8_t *mac, const uint8_t *data, int len) { handlePacket(mac, data, len); }
 #endif
-  ReceivedPacket p = {};
-  memcpy(p.mac, mac, 6);
-  p.length = len;
-  p.receivedAt = millis();
-  if (len == sizeof(GloveData))
-    memcpy(&p.data, data, sizeof(GloveData));
-  xQueueOverwrite(packetQueue, &p);
+
+bool startRadio()
+{
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  uint8_t mac[6];
+  esp_wifi_get_mac(WIFI_IF_STA, mac);
+  Serial.printf("This board MAC %02X:%02X:%02X:%02X:%02X:%02X\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  if (memcmp(mac, FORKLIFT_MAC, 6) != 0)
+    Serial.println("WARNING | This is not the forklift MAC in the code. Wrong board?");
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(CHANNEL, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+  if (esp_now_init() != ESP_OK)
+    return false;
+  esp_now_register_recv_cb(onRecv);
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, GLOVE_MAC, 6);
+  peer.channel = CHANNEL;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  return esp_now_add_peer(&peer) == ESP_OK;
 }
 
-void disableMotorOutputs()
-{
-  // Set outputs low before any initialization.
-  const int pins[] = {32, 33, 21, 22, 18, 19, 25, 26, 27, 14};
-  for (int pin : pins)
-  {
-    digitalWrite(pin, LOW);
-    pinMode(pin, OUTPUT);
-    digitalWrite(pin, LOW);
-  }
-}
+// ---------- State ----------
+bool radioOk = false, linkUp = false, seenOff = false;
+uint32_t sessionBoot = 0, lastSeq = 0, lastPacketAt = 0, gloveSeq = 0;
+uint8_t target = STOP, applied = STOP, state = FK_OFF;
+uint32_t pauseUntil = 0, lastFeedback = 0, fbSeq = 0;
+bool upperHit = false, lowerHit = false, liftBlocked = false;
+uint32_t beepUntil = 0;
 
-// Tuning values from the nine labelled gesture readings.
-const float DRIVE_ON = 18.0f, DRIVE_OFF = 10.0f;
-const float TURN_ON = 9.0f, TURN_OFF = 6.0f;
-const float REV_TURN_ON = 10.0f, REV_TURN_OFF = 6.0f;
-const float FWD_TURN_ON = 16.0f, FWD_TURN_OFF = 9.0f;
-const int FULL_POWER = 255; // reporting convention only; GPIO is digital
-const int FSR_PRESS = 500, FSR_RELEASE = 250;
-const unsigned long NEUTRAL_HOLD = 300;
-const unsigned long CAL_TIME = 1500;
-const unsigned long STARTUP_PREP = 3000;
-const unsigned long ARM_HOLD = 700;
-const unsigned long LIFT_MAX_MS = 100; // Commissioning: one pulse per press.
-const unsigned long MOTOR_PAUSE_MS = 100;
-const int ENA = 32, IN1 = 21, IN2 = 22, ENB = 33, IN3 = 18, IN4 = 19;
-const int RPWM = 25, LPWM = 26, REN = 27, LEN = 14;
-const int UPPER_LIMIT = 34, LOWER_LIMIT = 35;
-bool masterArmed = false, autoCalPending = true, prepStarted = false;
-bool manualCalibration = false, serialArmPending = false;
-int armStage = 0;
-bool armTiming = false;
-unsigned long armSince = 0, prepSince = 0;
-int actualLeft = 0, actualRight = 0, actualLift = 0;
-unsigned long motorStoppedAt = 0, liftStartedAt = 0;
-const char *hardwareStatus = "STOP";
-#if USE_TOF
-Adafruit_VL53L0X tof;
-bool tofReady = false, tofValid = false, tofBlocked = true;
-unsigned long tofAt = 0;
-uint16_t distanceMM = 0;
-#endif
-const unsigned long GESTURE_HOLD = 250;
-const unsigned long MAX_CONFIRM_GAP = 120;
-const float FILTER_TAU_MS = 100.0f;
-const float CAL_P_SPAN = 8.0f, CAL_R_SPAN = 10.0f;
+void setBuzzer(bool on) { digitalWrite(BUZZER, (on == BUZZER_ACTIVE_HIGH) ? HIGH : LOW); }
 
-struct Command
+void sendFeedback()
 {
-  const char *name;
-  int left, right; // Signed fixed power: +255 forward, -255 reverse, 0 off.
-  const char *lift;
-};
-Command command = {"STOP", 0, 0, "STOP"};
-const char *why = "WAITING FOR SIGNAL";
-// Before N, offsets are illustrative only; never arm from these defaults.
-float neutralP = -2.3f, neutralR = -16.0f;
-float pRel = 0, rRel = 0, steer = 0;
-float rawP = 0, rawR = 0;
-float pHistory[3] = {}, rHistory[3] = {};
-int histIndex = 0;
-bool filterReady = false;
-unsigned long filterAt = 0;
-int pendingDrive = 0, pendingTurn = 0;
-bool pendingGesture = false;
-unsigned long pendingSince = 0, pendingLast = 0;
-const char *calError = "HOLD NEUTRAL AND SEND N";
-int driveState = 0, turnState = 0, liftState = 0;
-bool fsr1Active = false, fsr2Active = false;
-bool calibrated = false, calibrating = false, armed = false;
-bool haveSequence = false, neutralTiming = false;
-uint32_t previousSequence = 0;
-unsigned long neutralSince = 0, calStart = 0;
-int calCount = 0;
-float sumP = 0, sumR = 0, minP = 0, maxP = 0, minR = 0, maxR = 0;
-float calRollAnchor = 0;
-
-float clampF(float x, float lo, float hi)
-{
-  return fminf(hi, fmaxf(lo, x));
-}
-float wrap(float a)
-{
-  while (a > 180.0f)
-    a -= 360.0f;
-  while (a < -180.0f)
-    a += 360.0f;
-  return a;
-}
-// A signed direction with hysteresis. At a reversal the opposite
-// direction must cross the activation threshold, not the release threshold.
-int axisState(float a, int prev, float on, float off)
-{
-  if (a >= on)
-    return 1;
-  if (a <= -on)
-    return -1;
-  if (prev == 1 && a > off)
-    return 1;
-  if (prev == -1 && a < -off)
-    return -1;
-  return 0;
-}
-bool pressureState(uint16_t a, bool prev)
-{
-  return prev ? a > FSR_RELEASE : a >= FSR_PRESS;
-}
-void stop(const char *reason)
-{
-  command = {"STOP", 0, 0, "STOP"};
-  why = reason;
-}
-void clearGesture()
-{
-  driveState = turnState = 0;
-  pendingGesture = false;
-}
-void resetFilter()
-{
-  filterReady = false;
-  histIndex = 0;
-}
-void disarm(const char *reason)
-{
-  armed = false;
-  neutralTiming = false;
-  clearGesture();
-  liftState = 0;
-  resetFilter();
-  stop(reason);
-}
-void lockMotion(const char *reason)
-{
-  masterArmed = false;
-  armStage = 0;
-  armTiming = false;
-  serialArmPending = false;
-  disarm(reason);
-}
-bool validData(const GloveData &d)
-{
-  return d.status == 1 && isfinite(d.pitch) && isfinite(d.roll) && fabsf(d.pitch) <= 180.0f && fabsf(d.roll) <= 180.0f && d.fsr1 <= 4095 && d.fsr2 <= 4095;
-}
-void beginCalibration(bool manual)
-{
-  manualCalibration = manual;
-  calibrated = false;
-  calibrating = true;
-  calCount = 0;
-  calStart = millis();
-  sumP = sumR = 0;
-  lockMotion("CALIBRATING - HOLD NEUTRAL");
-  Serial.println("Hold palm DOWN, both FSRs released, for 1.5 seconds.");
-}
-void failCalibration(const char *reason)
-{
-  calibrating = false;
-  calibrated = false;
-  calError = reason;
-  lockMotion(reason);
-  Serial.println(reason);
-}
-void captureNeutral(const GloveData &d, unsigned long now)
-{
-  // Explicit operator calibration; allow a larger mounting offset than V3.
-  // The physical palm-down position must be selected by the operator.
-  if (d.fsr1 > FSR_RELEASE || d.fsr2 > FSR_RELEASE ||
-      (!manualCalibration && (fabsf(d.pitch) > 45 || fabsf(d.roll) > 65)))
-  {
-    failCalibration("CAL REJECTED - PALM DOWN, RELEASE FSRs, SEND N");
-    return;
-  }
-  if (calCount == 0)
-  {
-    calRollAnchor = d.roll;
-    minP = maxP = d.pitch;
-    minR = maxR = d.roll;
-  }
-  float rr = calRollAnchor + wrap(d.roll - calRollAnchor);
-  minP = fminf(minP, d.pitch);
-  maxP = fmaxf(maxP, d.pitch);
-  minR = fminf(minR, rr);
-  maxR = fmaxf(maxR, rr);
-  sumP += d.pitch;
-  sumR += rr;
-  calCount++;
-  if (now - calStart < CAL_TIME)
-    return;
-  if (calCount < 20 || maxP - minP > CAL_P_SPAN || maxR - minR > CAL_R_SPAN)
-  {
-    failCalibration("CAL UNSTABLE - HOLD PALM DOWN AND SEND N");
-    return;
-  }
-  calibrating = false;
-  neutralP = sumP / calCount;
-  neutralR = wrap(sumR / calCount);
-  calibrated = true;
-  fsr1Active = fsr2Active = false;
-  lockMotion("NEUTRAL CALIBRATED - HOLD NEUTRAL THEN ARM");
-  Serial.printf("NEUTRAL SAVED | Pitch offset: %.1f | Roll offset: %.1f\n", neutralP, neutralR);
-}
-float median3(float a, float b, float c)
-{
-  return fmaxf(fminf(a, b), fminf(fmaxf(a, b), c));
-}
-void updateFilter(float p, float r, unsigned long now)
-{
-  if (!filterReady)
-  {
-    for (int i = 0; i < 3; ++i)
-    {
-      pHistory[i] = p;
-      rHistory[i] = r;
-    }
-    pRel = p;
-    rRel = r;
-    filterAt = now;
-    filterReady = true;
-    histIndex = 0;
-    return;
-  }
-  pHistory[histIndex] = p;
-  rHistory[histIndex] = r;
-  histIndex = (histIndex + 1) % 3;
-  float medP = median3(pHistory[0], pHistory[1], pHistory[2]);
-  // Unwrap around the current estimate before taking the median.
-  float medR = rRel + median3(wrap(rHistory[0] - rRel), wrap(rHistory[1] - rRel), wrap(rHistory[2] - rRel));
-  float dt = clampF((float)(now - filterAt), 1.0f, 120.0f);
-  float alpha = dt / (FILTER_TAU_MS + dt);
-  pRel += alpha * (medP - pRel);
-  rRel = wrap(rRel + alpha * wrap(medR - rRel));
-  filterAt = now;
-}
-struct Direction
-{
-  int drive, turn;
-};
-Direction interpret(float p, float r);
-bool sameDirection(Direction a, Direction b);
-bool isStop(Direction d);
-float steeringAngle(float p, float r, int drive)
-{
-  // Preserve cross-coupling observed in the nine original gestures.
-  float center = 0;
-  if (drive > 0)
-    center = 11.6f * clampF(p / 70.7f, 0, 1);
-  if (drive < 0)
-    center = -4.4f * clampF(-p / 42.3f, 0, 1);
-  float s = r - center;
-  return drive < 0 ? -s : s;
-}
-float turnOn(int d) { return d > 0 ? FWD_TURN_ON : d < 0 ? REV_TURN_ON
-                                                         : TURN_ON; }
-float turnOff(int d) { return d > 0 ? FWD_TURN_OFF : d < 0 ? REV_TURN_OFF
-                                                           : TURN_OFF; }
-Direction interpret(float p, float r)
-{
-  int d = axisState(p, driveState, DRIVE_ON, DRIVE_OFF);
-  int t = axisState(steeringAngle(p, r, d), d == driveState ? turnState : 0, turnOn(d), turnOff(d));
-  return {d, t};
-}
-bool sameDirection(Direction a, Direction b) { return a.drive == b.drive && a.turn == b.turn; }
-bool isStop(Direction d) { return d.drive == 0 && d.turn == 0; }
-// Pure mapping; physical output is applied separately by serviceMotors().
-// Backward-left means the rear travels toward the left, not nose-left yaw.
-void calculateDrive(float p, float r)
-{
-  steer = steeringAngle(p, r, driveState);
-  if (driveState == 0 && turnState == 0)
-  {
-    stop("NEUTRAL");
-    return;
-  }
-  why = "DRIVE INTENT";
-  if (driveState == 0)
-  {
-    command = turnState > 0 ? Command{"ROTATE LEFT", -FULL_POWER, FULL_POWER, "STOP"}
-                            : Command{"ROTATE RIGHT", FULL_POWER, -FULL_POWER, "STOP"};
-    return;
-  }
-  // Combined gestures: inner side OFF, outer side full power. No PWM.
-  int left = turnState > 0 ? 0 : driveState * FULL_POWER;
-  int right = turnState < 0 ? 0 : driveState * FULL_POWER;
-  const char *name;
-  if (driveState > 0)
-    name = turnState > 0 ? "FORWARD LEFT" : turnState < 0 ? "FORWARD RIGHT"
-                                                          : "FORWARD";
-  else
-    name = turnState > 0 ? "BACKWARD LEFT" : turnState < 0 ? "BACKWARD RIGHT"
-                                                           : "BACKWARD";
-  command = {name, left, right, "STOP"};
-}
-
-void confirmDrive(unsigned long now)
-{
-  Direction current = {driveState, turnState};
-  Direction filtered = interpret(pRel, rRel);
-  Direction raw = interpret(rawP, rawR);
-  // Stop immediately on neutral or actual loss/reversal of the primary axis.
-  // A single new direction must never be accepted from a transient.
-  if (isStop(raw) || isStop(filtered))
-  {
-    clearGesture();
-    stop("NEUTRAL");
-    return;
-  }
-  if ((current.drive != 0 && raw.drive != current.drive) ||
-      (current.drive == 0 && current.turn != 0 && raw.drive == 0 && raw.turn != current.turn))
-  {
-    clearGesture();
-    stop("RELEASE / REVERSAL");
-    return;
-  }
-  if (sameDirection(filtered, current) && strcmp(command.name, "STOP") != 0)
-  {
-    pendingGesture = false;
-    calculateDrive(pRel, rRel);
-    return;
-  }
-  // Do not preserve an obsolete movement while deciding a new direction.
-  if (!sameDirection(filtered, raw))
-  {
-    pendingGesture = false;
-    stop("FILTERING GESTURE");
-    return;
-  }
-  if (!pendingGesture || pendingDrive != filtered.drive || pendingTurn != filtered.turn ||
-      now - pendingLast > MAX_CONFIRM_GAP)
-  {
-    pendingGesture = true;
-    pendingDrive = filtered.drive;
-    pendingTurn = filtered.turn;
-    pendingSince = now;
-  }
-  pendingLast = now;
-  if (now - pendingSince < GESTURE_HOLD)
-  {
-    stop("CONFIRMING GESTURE");
-    return;
-  }
-  driveState = pendingDrive;
-  turnState = pendingTurn;
-  pendingGesture = false;
-  calculateDrive(pRel, rRel);
-}
-// Explicit arm handshake: neutral -> both FSRs held -> release -> neutral.
-// No motor output is allowed during the handshake. Both FSRs always stop motion.
-void serviceArming(const GloveData &d, unsigned long now)
-{
-  bool released = d.fsr1 <= FSR_RELEASE && d.fsr2 <= FSR_RELEASE;
-  bool both = d.fsr1 >= FSR_PRESS && d.fsr2 >= FSR_PRESS;
-  bool neutral = released && fabsf(rawP) <= DRIVE_OFF && fabsf(rawR) <= TURN_OFF && fabsf(pRel) <= DRIVE_OFF && fabsf(rRel) <= TURN_OFF;
-  if (armStage == 0 || armStage == 3)
-  {
-    if (!neutral)
-    {
-      armTiming = false;
-      if (armStage == 3 && serialArmPending)
-      {
-        armStage = 0;
-        serialArmPending = false;
-      }
-    }
-    else if (!armTiming)
-    {
-      armTiming = true;
-      armSince = now;
-    }
-    else if (now - armSince >= NEUTRAL_HOLD)
-    {
-      armTiming = false;
-      if (armStage == 0)
-        armStage = 1;
-      else
-      {
-        masterArmed = true;
-        armed = true;
-        armStage = 0;
-        serialArmPending = false;
-        clearGesture();
-        liftState = 0;
-      }
-    }
-  }
-  else if (armStage == 1)
-  {
-    if (both)
-    {
-      armStage = 2;
-      armSince = now;
-    }
-  }
-  else if (armStage == 2)
-  {
-    if (!both)
-      armStage = 1;
-    else if (now - armSince >= ARM_HOLD)
-    {
-      armStage = 3;
-      armTiming = false;
-    }
-  }
-  stop(masterArmed ? "ARMED - READY" : armStage == 0 ? "HOLD NEUTRAL TO START ARM"
-                                   : armStage == 1   ? "SEND A OR HOLD BOTH FSRs TO ARM"
-                                   : armStage == 2   ? "KEEP BOTH FSRs PRESSED"
-                                                     : "RELEASE BOTH FSRs AND RETURN TO NEUTRAL");
-}
-
-void processData(const GloveData &d, unsigned long now)
-{
-  if (!validData(d))
-  {
-    if (calibrating)
-      calError = "CAL INTERRUPTED - SEND N";
-    calibrating = false;
-    prepStarted = false;
-    lockMotion("INVALID SENSOR");
-    return;
-  }
-  if (calibrating)
-  {
-    captureNeutral(d, now);
-    return;
-  }
-  if (!calibrated)
-  {
-    if (autoCalPending)
-    {
-      if (!prepStarted)
-      {
-        prepStarted = true;
-        prepSince = now;
-      }
-      if (now - prepSince >= STARTUP_PREP)
-      {
-        autoCalPending = false;
-        beginCalibration(false);
-      }
-      else
-        stop("STARTUP - HOLD PALM DOWN FOR CALIBRATION");
-    }
-    else
-      stop(calError);
-    return;
-  }
-  rawP = d.pitch - neutralP;
-  rawR = wrap(d.roll - neutralR);
-  updateFilter(rawP, rawR, now);
-  fsr1Active = pressureState(d.fsr1, fsr1Active);
-  fsr2Active = pressureState(d.fsr2, fsr2Active);
-  if (!masterArmed)
-  {
-    serviceArming(d, now);
-    return;
-  }
-  if (fsr1Active && fsr2Active)
-  {
-    lockMotion("BOTH FSRs - STOP ALL");
-    return;
-  }
-  if (!armed)
-  {
-    bool neutral = fabsf(pRel) <= DRIVE_OFF && fabsf(rRel) <= TURN_OFF && fabsf(rawP) <= DRIVE_OFF && fabsf(rawR) <= TURN_OFF && d.fsr1 <= FSR_RELEASE && d.fsr2 <= FSR_RELEASE;
-    if (!neutral)
-      neutralTiming = false;
-    else if (!neutralTiming)
-    {
-      neutralTiming = true;
-      neutralSince = now;
-    }
-    else if (now - neutralSince >= NEUTRAL_HOLD)
-    {
-      armed = true;
-      neutralTiming = false;
-    }
-    stop(armed ? "NEUTRAL - READY" : "RETURN TO NEUTRAL TO ARM");
-    return;
-  }
-  int requestedLift = fsr1Active ? 1 : fsr2Active ? -1
-                                                  : 0;
-  if (liftState != 0 && requestedLift != liftState)
-  {
-    disarm("LIFT RELEASE/CHANGE - RETURN TO NEUTRAL");
-    return;
-  }
-  if (requestedLift != 0)
-  {
-    liftState = requestedLift;
-    clearGesture();
-    command = requestedLift > 0 ? Command{"LIFT UP", 0, 0, "UP"} : Command{"LIFT DOWN", 0, 0, "DOWN"};
-    why = "LIFT INTENT";
-    return;
-  }
-  // Reject extreme or flipped orientations for driving preview.
-  if (fabsf(rawP) > 110.0f || fabsf(rawR) > 85.0f ||
-      fabsf(pRel) > 110.0f || fabsf(rRel) > 85.0f)
-  {
-    disarm("OUTSIDE DRIVING RANGE - RETURN TO NEUTRAL");
-    return;
-  }
-  confirmDrive(now);
-}
-
-// Output layer. L298N enables are digital HIGH/LOW, exactly as in manual test.
-// BTS7960 lift uses the polarity verified with the replacement driver.
-void stopHardware(unsigned long now)
-{
-  if (actualLeft || actualRight || actualLift)
-    motorStoppedAt = now;
-  digitalWrite(REN, LOW);
-  digitalWrite(LEN, LOW);
-  digitalWrite(RPWM, LOW);
-  digitalWrite(LPWM, LOW);
-  digitalWrite(ENA, LOW);
-  digitalWrite(ENB, LOW);
-  digitalWrite(IN1, LOW);
-  digitalWrite(IN2, LOW);
-  digitalWrite(IN3, LOW);
-  digitalWrite(IN4, LOW);
-  actualLeft = actualRight = actualLift = 0;
-}
-void setDrive(int left, int right)
-{
-  // Disable a channel before changing its polarity or going to zero.
-  if (((left > 0) - (left < 0)) != ((actualLeft > 0) - (actualLeft < 0)))
-    digitalWrite(ENA, LOW);
-  if (((right > 0) - (right < 0)) != ((actualRight > 0) - (actualRight < 0)))
-    digitalWrite(ENB, LOW);
-  digitalWrite(IN1, left > 0 ? HIGH : LOW);
-  digitalWrite(IN2, left < 0 ? HIGH : LOW);
-  digitalWrite(IN3, right > 0 ? HIGH : LOW);
-  digitalWrite(IN4, right < 0 ? HIGH : LOW);
-  digitalWrite(ENA, left != 0 ? HIGH : LOW);
-  digitalWrite(ENB, right != 0 ? HIGH : LOW);
-  actualLeft = left;
-  actualRight = right;
-}
-void updateToF()
-{
-#if USE_TOF
-  if (tofReady && tof.isRangeComplete())
-  {
-    uint16_t mm = tof.readRangeResult();
-    tofValid = tof.readRangeStatus() == 0 && mm > 0 && mm <= 600;
-    if (tofValid)
-    {
-      distanceMM = mm;
-      tofAt = millis();
-      if (mm <= 80)
-        tofBlocked = true;
-      else if (mm >= 100)
-        tofBlocked = false;
-    }
-  }
-#endif
-}
-const char *liftBlock(int direction, unsigned long now)
-{
-  (void)now;
-  if (!LIFT_ENABLED)
-    return "LIFT DISABLED - VERIFY LIMIT SWITCHES";
-  // NC switches: LOW=closed/free, HIGH=pressed/open. External pull-ups mandatory.
-  if (direction > 0 && digitalRead(UPPER_LIMIT) == HIGH)
-    return "UPPER LIMIT OPEN";
-  if (direction < 0 && digitalRead(LOWER_LIMIT) == HIGH)
-    return "LOWER LIMIT OPEN";
-#if USE_TOF
-  if (direction > 0 && (!tofReady || !tofValid || now - tofAt > 120 || tofBlocked))
-    return "TOF UP BLOCKED";
-#endif
-  return nullptr;
-}
-void serviceMotors(unsigned long now)
-{
-  hardwareStatus = "STOP";
-  if (received && now - latest.receivedAt > TIMEOUT)
-  {
-    lockMotion("NO SIGNAL");
-    stopHardware(now);
-    return;
-  }
-  if (!masterArmed || !armed || !calibrated || !received || !validData(latest.data))
-  {
-    stopHardware(now);
-    return;
-  }
-  int lift = strcmp(command.lift, "UP") == 0 ? 1 : strcmp(command.lift, "DOWN") == 0 ? -1
-                                                                                     : 0;
-  if (actualLift && now - liftStartedAt >= LIFT_MAX_MS)
-  {
-    stopHardware(now);
-    disarm("LIFT PULSE COMPLETE - RELEASE AND RETURN TO NEUTRAL");
-    Serial.println("LIFT PULSE COMPLETE");
-    return;
-  }
-  if (lift)
-  {
-    const char *reason = liftBlock(lift, now);
-    if (reason)
-    {
-      stopHardware(now);
-      disarm(reason);
-      hardwareStatus = reason;
-      Serial.printf("LIFT BLOCKED: %s\n", reason);
-      return;
-    }
-    if (actualLeft || actualRight || (actualLift && actualLift != lift))
-    {
-      stopHardware(now);
-      return;
-    }
-    if (!actualLift)
-    {
-      if (now - motorStoppedAt < MOTOR_PAUSE_MS)
-        return;
-      digitalWrite(RPWM, lift < 0 ? HIGH : LOW); // DOWN
-      digitalWrite(LPWM, lift > 0 ? HIGH : LOW); // UP
-      liftStartedAt = now;
-      digitalWrite(REN, HIGH);
-      digitalWrite(LEN, HIGH);
-      actualLift = lift;
-      Serial.println(lift > 0 ? "LIFT UP - PULSE" : "LIFT DOWN - PULSE");
-    }
-    hardwareStatus = lift > 0 ? "LIFT UP" : "LIFT DOWN";
-    return;
-  }
-  int left = command.left, right = command.right;
-  if (!left && !right)
-  {
-    stopHardware(now);
-    return;
-  }
-  if (actualLift || actualLeft * left < 0 || actualRight * right < 0)
-  {
-    stopHardware(now);
-    return;
-  }
-  if (!actualLeft && !actualRight && now - motorStoppedAt < MOTOR_PAUSE_MS)
-    return;
-  setDrive(left, right);
-  hardwareStatus = "DRIVING";
+  FeedbackPacket f;
+  f.magic = MAGIC_FB;
+  f.version = VERSION;
+  f.seq = ++fbSeq;
+  f.gloveSeq = gloveSeq;
+  f.applied = applied;
+  f.state = state;
+  f.left = MOTION[applied].left * 255;
+  f.right = MOTION[applied].right * 255;
+  f.lift = MOTION[applied].lift;
+  f.limits = (upperHit ? 1 : 0) | (lowerHit ? 2 : 0) | (liftBlocked ? 4 : 0);
+  esp_now_send(GLOVE_MAC, (const uint8_t *)&f, sizeof(f));
 }
 
 void setup()
 {
-  disableMotorOutputs();
-  pinMode(UPPER_LIMIT, INPUT);
-  pinMode(LOWER_LIMIT, INPUT);
-  stopHardware(millis());
-  Serial.begin(115200);
-#if USE_TOF
-  Wire.begin(4, 17);
-  Wire.setTimeOut(20);
-  tofReady = tof.begin() && tof.startRangeContinuous(30);
-  if (!tofReady)
-    Serial.println("TOF ERROR - UP BLOCKED");
-#else
-  Serial.println("COMMISSIONING: ToF disabled; NC limit switches required");
-#endif
-  delay(500);
-  Serial.println("=== FORKLIFT FIXED SPEED V6 ===");
-  Serial.printf("Lift enabled: %s\n", LIFT_ENABLED ? "YES - NC SWITCHES REQUIRED" : "NO - VERIFY LIMIT SWITCHES FIRST");
-  Serial.println("MOTORS DISARMED AT STARTUP");
-  startRadio(FORKLIFT_MAC);
-  packetQueue = xQueueCreate(1, sizeof(ReceivedPacket));
-  if (!packetQueue)
+  // Motor pins safe first
+  const int pins[] = {ENA, IN1, IN2, ENB, IN3, IN4, RPWM, LPWM, REN, LEN};
+  for (int p : pins)
   {
-    Serial.println("ERROR: receive queue allocation");
-    while (true)
-      delay(1000);
+    pinMode(p, OUTPUT);
+    digitalWrite(p, LOW);
   }
-  check(esp_now_register_recv_cb(onReceive), "Register receive callback");
-  Serial.print("Expected glove: ");
-  printMAC(GLOVE_MAC);
+  liftPwmBegin();
+  liftPwm(RPWM, 0);
+  liftPwm(LPWM, 0);
+  pinMode(STATUS_LED, OUTPUT);
+  digitalWrite(STATUS_LED, LOW);
+  pinMode(BUZZER, OUTPUT);
+  setBuzzer(false);
+  pinMode(UPPER_LIMIT, INPUT); // GPIO34/35 have no internal pull-ups: the external resistors do this
+  pinMode(LOWER_LIMIT, INPUT);
+  Serial.begin(115200);
+  delay(300);
   Serial.println();
-  Serial.println("ESP-NOW READY | Hold palm down for automatic calibration");
-  Serial.println("N = recalibrate; A = arm at neutral; S = stop/disarm");
+  Serial.println("=== FORKLIFT FINAL | Limit switches on 34 (upper) and 35 (lower) ===");
+  radioOk = startRadio();
+  Serial.println(radioOk ? "FORKLIFT READY | Motors OFF. Waiting for the glove." : "ERROR | ESP-NOW setup failed. Motors stay OFF.");
 }
 
 void loop()
 {
-  unsigned long now = millis();
-  while (Serial.available())
+  uint32_t now = millis();
+  if (!radioOk)
   {
-    char c = Serial.read();
-    if (c == 'N' || c == 'n')
-    {
-      if (received && now - latest.receivedAt <= TIMEOUT && validData(latest.data))
-      {
-        autoCalPending = false;
-        beginCalibration(true);
-        stopHardware(now);
-      }
-      else
-        Serial.println("Cannot calibrate: no fresh valid sensor data");
-    }
-    else if (c == 'A' || c == 'a')
-    {
-      // Explicit bench arming, independent of FSR presses, never automatic.
-      if (!masterArmed && calibrated && !calibrating && filterReady &&
-          received && now - latest.receivedAt <= TIMEOUT && validData(latest.data) &&
-          latest.data.fsr1 <= FSR_RELEASE && latest.data.fsr2 <= FSR_RELEASE &&
-          fabsf(latest.data.pitch - neutralP) <= DRIVE_OFF &&
-          fabsf(wrap(latest.data.roll - neutralR)) <= TURN_OFF &&
-          fabsf(pRel) <= DRIVE_OFF && fabsf(rRel) <= TURN_OFF)
-      {
-        armStage = 3;
-        armTiming = false;
-        serialArmPending = true;
-        stop("ARM REQUEST - HOLD NEUTRAL");
-        Serial.println("ARM REQUEST ACCEPTED - HOLD NEUTRAL");
-      }
-      else
-        Serial.println("A REJECTED - NEED CALIBRATED NEUTRAL AND FRESH SIGNAL");
-    }
-    else if (c == 'S' || c == 's')
-    {
-      calibrated = calibrating = false;
-      autoCalPending = false;
-      calError = "MANUAL STOP - SEND N TO REARM";
-      lockMotion(calError);
-      stopHardware(now);
-    }
+    applyMotion(STOP);
+    delay(100);
+    return;
   }
-  ReceivedPacket packet;
-  if (xQueueReceive(packetQueue, &packet, 0) == pdTRUE)
+
+  if (rxNew)
   {
-    const char *reason = nullptr;
-    if (memcmp(packet.mac, GLOVE_MAC, 6) != 0)
-      reason = "WRONG SENDER MAC";
-    else if (packet.length != sizeof(GloveData))
-      reason = "WRONG PACKET SIZE";
-    else if (packet.data.magic != MAGIC)
-      reason = "WRONG PROTOCOL";
-    if (reason)
-    {
-      rejected++;
-      if (rejected == 1 || millis() - lastRejectPrint >= 1000)
-      {
-        lastRejectPrint = millis();
-        Serial.printf("REJECTED | %s\n", reason);
-      }
+    CommandPacket p;
+    portENTER_CRITICAL(&rxMux);
+    p = rxPacket;
+    rxNew = false;
+    portEXIT_CRITICAL(&rxMux);
+    bool accept = true;
+    if (p.bootId != sessionBoot)
+    { // glove restarted: new session, must see OFF first
+      sessionBoot = p.bootId;
+      seenOff = false;
     }
-    else
+    else if ((int32_t)(p.seq - lastSeq) <= 0)
     {
-      uint32_t seq = packet.data.sequence;
-      if (!haveSequence || seq != previousSequence)
-      {
-        if (haveSequence && (int32_t)(seq - previousSequence) < 0)
-        {
-          calibrated = calibrating = false;
-          autoCalPending = true;
-          prepStarted = false;
-          calError = "GLOVE RESTARTED - HOLD NEUTRAL";
-          lockMotion(calError);
-          stopHardware(millis());
-        }
-        if (received && packet.receivedAt - latest.receivedAt > TIMEOUT)
-        {
-          if (calibrating)
-            calError = "CAL INTERRUPTED - SEND N";
-          calibrating = false;
-          prepStarted = false;
-          lockMotion("LINK GAP - REARM");
-          stopHardware(millis());
-        }
-        previousSequence = seq;
-        haveSequence = true;
-        latest = packet;
-        received = true;
-        accepted++;
-        now = millis();
-        if (now - latest.receivedAt <= TIMEOUT)
-          processData(latest.data, now);
-      }
+      accept = false; // old or repeated packet
     }
-  }
-  now = millis();
-  if (!received || now - latest.receivedAt > TIMEOUT)
-  {
-    if (calibrating)
-      calError = "CAL INTERRUPTED - SEND N";
-    calibrating = false;
-    prepStarted = false;
-    lockMotion("NO SIGNAL");
-  }
-  // Stop or enforce the lift timeout before accessing the optional I2C sensor.
-  serviceMotors(now);
-  updateToF();
-  now = millis();
-  serviceMotors(now);
-  if (now - lastPrint >= 250)
-  {
-    lastPrint = now;
-    if (!received || now - latest.receivedAt > TIMEOUT)
+    if (accept)
     {
-      Serial.println("NO SIGNAL | Pitch: -- | Roll: -- | Interpretation: STOP");
-    }
-    else
-    {
-      const GloveData &d = latest.data;
-      if (!validData(d))
+      lastSeq = p.seq;
+      gloveSeq = p.seq;
+      lastPacketAt = now;
+      if (!linkUp)
       {
-        Serial.printf("CONNECTED | Pitch: -- | Roll: -- | Interpretation: STOP | Sensor: %s\n", d.status == 1 ? "INVALID VALUES" : sensorStatus(d.status));
+        linkUp = true;
+        Serial.println("LINK UP | Glove heard.");
       }
-      else if (!calibrated || !filterReady)
+      if (!p.enabled)
       {
-        Serial.printf("CONNECTED | Raw P: %.1f | Raw R: %.1f | Interpretation: STOP | FSR1: %u FSR2: %u | %s\n", d.pitch, d.roll, (unsigned)d.fsr1, (unsigned)d.fsr2, why);
+        seenOff = true;
+        target = STOP;
+        state = FK_OFF;
+      }
+      else if (!seenOff)
+      {
+        target = STOP;
+        state = FK_NEEDS_RESTART;
       }
       else
       {
-        // Display zero in the neutral dead zone, not a false claim of exact angles.
-        bool zero = !fsr1Active && !fsr2Active && fabsf(rawP) <= DRIVE_OFF && fabsf(rawR) <= TURN_OFF &&
-                    fabsf(pRel) <= DRIVE_OFF && fabsf(rRel) <= TURN_OFF;
-        Serial.printf("Pitch: %.1f | Roll: %.1f | Interpretation: %s | FSR1: %u | FSR2: %u",
-                      zero ? 0.0f : pRel, zero ? 0.0f : rRel, command.name, (unsigned)d.fsr1, (unsigned)d.fsr2);
-        Serial.printf(" | Actual L:%d R:%d Lift:%s | %s | Upper:%s Lower:%s", actualLeft, actualRight, actualLift > 0 ? "UP" : actualLift < 0 ? "DOWN"
-                                                                                                                                              : "STOP",
-                      hardwareStatus, digitalRead(UPPER_LIMIT) == HIGH ? "OPEN" : "FREE", digitalRead(LOWER_LIMIT) == HIGH ? "OPEN" : "FREE");
-        if (strcmp(why, "DRIVE INTENT") != 0 && strcmp(why, "NEUTRAL") != 0)
-          Serial.printf(" | %s", why);
-        Serial.println();
+        target = p.cmd;
+        state = FK_OBEYING;
       }
     }
   }
-  delay(5);
+
+  // Watchdog: no fresh valid packet -> stop, and require OFF then ON again
+  if (linkUp && now - lastPacketAt > WATCHDOG_MS)
+  {
+    linkUp = false;
+    seenOff = false;
+    target = STOP;
+    state = FK_NEEDS_RESTART;
+    Serial.println("LINK LOST | No glove packets for 250 ms. Everything stopped.");
+  }
+
+  // Limit switches: HIGH = pressed (or wire broken). Checked every loop, even without packets.
+  bool up = digitalRead(UPPER_LIMIT) == HIGH, low = digitalRead(LOWER_LIMIT) == HIGH;
+  if (up != upperHit)
+  {
+    upperHit = up;
+    Serial.println(up ? "UPPER LIMIT | Pressed. Lift up blocked." : "UPPER LIMIT | Released.");
+    if (up)
+      beepUntil = now + 500;
+  }
+  if (low != lowerHit)
+  {
+    lowerHit = low;
+    Serial.println(low ? "LOWER LIMIT | Pressed. Lift down blocked." : "LOWER LIMIT | Released.");
+    if (low)
+      beepUntil = now + 500;
+  }
+  uint8_t want = target;
+  liftBlocked = (MOTION[want].lift > 0 && upperHit) || (MOTION[want].lift < 0 && lowerHit);
+  if (liftBlocked)
+    want = STOP;
+
+  digitalWrite(STATUS_LED, (upperHit || lowerHit) ? HIGH : LOW);
+  setBuzzer((int32_t)(beepUntil - now) > 0 || (liftBlocked && (now / 150) % 2 == 0));
+
+  // Apply with a 100 ms all-off pause between different moves
+  if (want != applied)
+  {
+    if (applied != STOP)
+    {
+      applyMotion(STOP);
+      Serial.printf("APPLIED | STOP (was %s)\n", cmdName(applied));
+      applied = STOP;
+      pauseUntil = now + PAUSE_MS;
+      sendFeedback();
+      lastFeedback = now;
+    }
+    if (applied == STOP && want != STOP)
+    {
+      if ((int32_t)(now - pauseUntil) >= 0)
+      {
+        applyMotion(want);
+        applied = want;
+        Serial.printf("APPLIED | %s\n", cmdName(applied));
+        sendFeedback();
+        lastFeedback = now;
+      }
+      else if (state == FK_OBEYING)
+      {
+        state = FK_PAUSE;
+      }
+    }
+  }
+  else if (state == FK_PAUSE)
+  {
+    state = FK_OBEYING;
+  }
+
+  if (now - lastFeedback >= FEEDBACK_MS)
+  {
+    lastFeedback = now;
+    sendFeedback();
+  }
 }
